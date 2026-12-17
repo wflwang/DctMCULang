@@ -73,6 +73,10 @@ function isMacroDefinition(text: string): { isMacro: boolean; macroName: string 
 
 // 展开 #define
 function expandDefines(text: string, defines: Map<string, string>): string {
+  // 防御: 调用方可能传入 undefined (操作数数组越界), 直接返回空串避免 replace 崩溃
+  if (typeof text !== 'string') {
+    return '';
+  }
   let result = text;
   let changed = true;
   // 递归展开嵌套的宏定义（如 ad10→d87→bb3→y38→39）
@@ -201,7 +205,7 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>): {
     }
 
     // 收集 include 文件路径
-    const includeMatch = trimLine.match(/#include\s+([">])([^">]+)\1/i);
+    const includeMatch = trimLine.match(/\s*#?include\s+([">])([^">]+)\1/i);
     if (includeMatch) {
       const incPath = path.join(dir, includeMatch[2]);
       includes.push(incPath);
@@ -332,6 +336,12 @@ function evaluateExpression(expr: string, defines: Map<string, string>): number 
 function validateOperand(operand: string, defines: Map<string, string>): { valid: boolean; value?: number; error?: string } {
   const trimmed = operand.trim();
 
+  // PDK 累加器 a/A 是内建寄存器, 不是用户符号, 直接合法
+  // 例: mov a,0x30 / mov RAM,a / add a,x
+  if (/^[aA]$/.test(trimmed)) {
+    return { valid: true };
+  }
+
   // 处理带逗号的操作数格式（如 porta,3、port,5）
   // 只验证第一个部分（寄存器/符号）是否定义，逗号后的位值由汇编器处理
   if (trimmed.includes(',')) {
@@ -414,7 +424,7 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
     if (trimLine.startsWith(';') || trimLine.startsWith('//')) continue;
     
     // 收集 include 文件路径
-    const includeMatch = trimLine.match(/#include\s+([">])([^">]+)\1/i);
+    const includeMatch = trimLine.match(/\s*#?include\s+([">])([^">]+)\1/i);
     if (includeMatch) {
       const incPath = path.join(dir, includeMatch[2]);
       includePaths.push(incPath);
@@ -427,6 +437,23 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
     includeDefines.forEach(d => defines.add(d));
   }
   
+  // 收集 .ramadr 块内的 byte/word 变量名 (RAM_MAP.asm 等)
+  // 这些变量在主 asm 中作为符号使用, checker 必须识别为已定义
+  let inRamBlock = false;
+  for (const line of lines) {
+    const trimLine = line.trim();
+    if (trimLine.startsWith(';') || trimLine.startsWith('//')) continue;
+    if (/^\.ramadr\s+/i.test(trimLine)) { inRamBlock = true; continue; }
+    if (inRamBlock) {
+      const varMatch = trimLine.match(/^\s*(?:byte|word)\s+([A-Za-z_][A-Za-z0-9_]*)/i);
+      if (varMatch) {
+        defines.add(varMatch[1].toUpperCase());
+        continue;
+      }
+      if (!/^\s*(?:byte|word)\b/i.test(trimLine)) inRamBlock = false;
+    }
+  }
+
   // 处理当前文件中的 #DEFINE，考虑条件编译
   let depth = 0;
   let active = true;
@@ -787,7 +814,7 @@ export function checkSyntaxErrors(document: vscode.TextDocument): PDKSyntaxResul
     if (VALID_PSEUDO.has(originalInst) || DEFINE_PSEUDO.has(originalInst)) {
       // #include 文件存在性检查
       if (inst === 'INCLUDE' || inst === '#INCLUDE') {
-        const includeMatch = text.match(/#include\s+([">])([^">]+)\1/i);
+        const includeMatch = text.match(/\s*#?include\s+([">])([^">]+)\1/i);
         if (includeMatch) {
           const fileName = includeMatch[2];
           const quotePos = text.indexOf(includeMatch[1]);

@@ -21,12 +21,12 @@
         },
         {
             "name": "keyword.control.pseudo.pdk",
-            "match": "#(?i)\\b(DEFINE|INCLUDE|IF|IFDEF|IFNDEF|ELIF|ELSE|ENDIF)\\b",
+            "match": "#(?i)\\b(DEFINE|INCLUDE|IF|IFDEF|IFNDEF|ELIF|ELSE|ELSEIFDEF|ENDIF)\\b",
             "settings": { "foreground": "#6699FF" }
         },
         {
             "name": "keyword.control.pseudo.pdk",
-            "match": "(?i)\\b(IF|IFDEF|IFNDEF|ELIF|ELSE|ENDIF)\\b",
+            "match": "(?i)\\b(IF|IFDEF|IFNDEF|ELIF|ELSE|ELSEIFDEF|ENDIF)\\b",
             "settings": { "foreground": "#6699FF" }
         },
 

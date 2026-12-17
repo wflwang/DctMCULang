@@ -224,12 +224,8 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>, parentDe
   const content = fs.readFileSync(filePath, 'utf-8');
   const lines = content.split('\n');
   const dir = path.dirname(filePath);
-
-  let inCblock = false;
-  let cblockStartNum = 0;
-  let cblockCurrentNum = 0;
   
-  // 条件编译相关变量
+  // 条件编译相关变量（用于第一遍扫描）
   let depth = 0;
   let active = true;
   const stack: boolean[] = [];
@@ -239,7 +235,8 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>, parentDe
   if (parentDefines) {
     parentDefines.forEach(d => localDefines.add(d));
   }
-
+  
+  // 第一遍：先收集所有 include 文件路径和 #DEFINE
   for (const line of lines) {
     const trimLine = line.trim();
     if (!trimLine || trimLine.startsWith(';') || trimLine.startsWith('//')) continue;
@@ -310,28 +307,151 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>, parentDe
     }
 
     // #DEFINE xxx yyy 或 #DEFINE xxx 0x38 或 #DEFINE xxx 格式（xxx后面是注释）
-    // 支持: #DEFINE temp yel, #DEFINE temp 0x38, #DEFINE temp 38
-    // 先去除尾部注释再匹配（必须在 cblock 之前处理，因为 cblock 可能使用 #define 的值）
     const defLineWithoutComment = trimLine.replace(/;.*$/, '').trim();
     const defMatch = defLineWithoutComment.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
     if (defMatch) {
       const name = defMatch[1].toUpperCase();
       const value = defMatch[2] ? defMatch[2].trim() : '';
       defines.set(name, value);
-      localDefines.add(name); // 添加到本地 defines，用于后续条件编译判断
+      localDefines.add(name);
+      continue;
+    }
+
+    // 收集 include 文件路径
+    // 支持多种格式: #include "file.h", #include <file.h>, #include file.h
+    let includeMatch = trimLine.match(/#include\s+([">])([^>"]+)\1/i);
+    if (includeMatch) {
+      const incPath = path.join(dir, includeMatch[2]);
+      includes.push(incPath);
+    } else {
+      // 尝试匹配没有引号的格式
+      includeMatch = trimLine.match(/#include\s+([A-Za-z0-9_.\\/]+)/i);
+      if (includeMatch) {
+        const incPath = path.join(dir, includeMatch[1]);
+        includes.push(incPath);
+      }
+    }
+  }
+  
+  // 第二遍：先递归处理 include 文件，获取所有定义（这样 cblock 可以使用 include 文件中的符号）
+  for (const incPath of includes) {
+    const result = collectSymbolsFromFile(incPath, visited, localDefines);
+    // 合并符号（不覆盖当前文件的符号）
+    result.labels.forEach(l => labels.add(l));
+    result.macros.forEach(m => macros.add(m));
+    result.defines.forEach((v, k) => {
+      if (!defines.has(k)) {
+        defines.set(k, v);
+        localDefines.add(k); // 也添加到 localDefines，用于条件编译判断
+      }
+    });
+  }
+  
+  // 第三遍：处理 cblock 和其他标签
+  // 使用一个新的 Set 来跟踪当前文件中定义的符号（用于 ifndef 判断）
+  let inCblock = false;
+  let cblockStartNum = 0;
+  let cblockCurrentNum = 0;
+  depth = 0;
+  active = true;
+  stack.length = 0;
+  const currentFileDefines = new Set<string>(); // 当前文件中定义的符号
+  
+  for (const line of lines) {
+    const trimLine = line.trim();
+    if (!trimLine || trimLine.startsWith(';') || trimLine.startsWith('//')) continue;
+
+    // 处理条件编译指令
+    if (active) {
+      // #IFDEF xxx - 检查符号是否在 include 文件或当前文件之前定义
+      const ifdefMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IFDEF)\s+(\w+)/i);
+      if (ifdefMatch) {
+        const defineName = ifdefMatch[2].toUpperCase();
+        // 检查符号是否在 include 文件中定义，或者在当前文件中之前定义
+        const isDefined = defines.has(defineName) || currentFileDefines.has(defineName);
+        stack.push(active);
+        active = isDefined;
+        depth++;
+        continue;
+      }
+      
+      // #IFNDEF xxx - 检查符号是否在 include 文件或当前文件之前定义
+      const ifndefMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IFNDEF)\s+(\w+)/i);
+      if (ifndefMatch) {
+        const defineName = ifndefMatch[2].toUpperCase();
+        // 检查符号是否在 include 文件中定义，或者在当前文件中之前定义
+        // 注意：当前文件中后续定义的符号不算"已定义"
+        const isDefinedInInclude = defines.has(defineName) && !currentFileDefines.has(defineName);
+        const isDefinedEarlier = currentFileDefines.has(defineName);
+        const isDefined = isDefinedInInclude || isDefinedEarlier;
+        stack.push(active);
+        active = !isDefined;
+        depth++;
+        continue;
+      }
+      
+      // #IF xxx（支持比较表达式）
+      const ifMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IF)\s+(.+)/i);
+      if (ifMatch) {
+        const condition = ifMatch[2].trim();
+        const result = evaluateConditionWithMap(condition, defines);
+        stack.push(active);
+        active = result;
+        depth++;
+        continue;
+      }
+    }
+    
+    // #ELSE
+    if (/^\s*(?:#\s*)?\.?(ELSE)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = !active;
+      }
+      continue;
+    }
+    
+    // #ELIF xxx
+    if (/^\s*(?:#\s*)?\.?(ELIF)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = !active;
+      }
+      continue;
+    }
+    
+    // #ENDIF
+    if (/^\s*(?:#\s*)?\.?(ENDIF)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = stack.pop() || true;
+        depth--;
+      }
+      continue;
+    }
+
+    // 只有在活动块中才处理符号定义
+    if (!active) {
+      continue;
+    }
+
+    // #DEFINE 已经在第一遍处理过了，但需要记录到 currentFileDefines
+    const defMatch = trimLine.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+    if (defMatch) {
+      const name = defMatch[1].toUpperCase();
+      currentFileDefines.add(name); // 记录当前文件中定义的符号
       continue;
     }
 
     // 处理 cblock 开始
-    const cblockMatch = trimLine.match(/^\s*CBLOCK\s+(\S+)/i);
+    const cblockMatch = trimLine.match(/^\s*CBLOCK\s+(.+)/i);
     if (cblockMatch) {
-      let startNumStr = cblockMatch[1];
-      // 如果是宏定义，尝试展开
-      const upperStart = startNumStr.toUpperCase();
-      if (defines.has(upperStart)) {
-        startNumStr = defines.get(upperStart)!;
+      let startNumStr = cblockMatch[1].trim().replace(/;.*$/, '').trim();
+      // 先展开表达式中的所有宏定义（如 RTempIdx+28 -> 0x30+28）
+      startNumStr = expandDefines(startNumStr, defines);
+      // 先尝试直接解析数字
+      let startNum = parseNumber(startNumStr);
+      // 如果直接解析失败，尝试计算表达式（支持 +、-、*、/ 等运算符）
+      if (startNum === null && /[+\-*/|\(\)]/.test(startNumStr)) {
+        startNum = evaluateExpression(startNumStr, defines);
       }
-      const startNum = parseNumber(startNumStr);
       if (startNum !== null && startNum >= 0 && startNum <= 255) {
         inCblock = true;
         cblockStartNum = startNum;
@@ -355,6 +475,7 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>, parentDe
           const upperName = varName.toUpperCase();
           labels.add(upperName);
           defines.set(upperName, cblockCurrentNum.toString());
+          localDefines.add(upperName); // 添加到 localDefines，用于条件编译判断
           cblockCurrentNum++;
         }
       }
@@ -386,7 +507,7 @@ function collectSymbolsFromFile(filePath: string, visited: Set<string>, parentDe
       labels.add(name);
     }
 
-    // MACRO
+    // MACRO（只在活动块中处理）
     const macroInfo = isMacroDefinition(trimLine);
     if (macroInfo.isMacro) {
       macros.add(macroInfo.macroName);
@@ -441,8 +562,8 @@ function collectSymbols(document: vscode.TextDocument, docDir: string): {
     result.defines.forEach((v, k) => {
       if (isMainFile || !defines.has(k)) {
         defines.set(k, v);
-        currentDefines.add(k); // 添加到当前 defines，传递给子文件
       }
+      currentDefines.add(k); // 始终更新 currentDefines，确保传递给子文件
     });
 
     // 递归处理所有 include 文件，传递当前的 defines
@@ -674,9 +795,9 @@ function validateOperand(operand: string, defines: Map<string, string>): { valid
   return { valid: true, value: resolved };
 }
 
-// 递归收集所有文件中的 #DEFINE 指令
-function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<string> {
-  const defines = new Set<string>();
+// 递归收集所有文件中的 #DEFINE 指令和 cblock 内部变量
+function collectDefinesFromFile(filePath: string, visited: Set<string>): Map<string, string> {
+  const defines = new Map<string, string>();
   
   if (!fs.existsSync(filePath) || visited.has(filePath)) {
     return defines;
@@ -687,11 +808,107 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
   const lines = content.split('\n');
   const dir = path.dirname(filePath);
   
-  // 先收集所有 include 文件路径
+  // 第一遍：先收集当前文件的 #DEFINE 和 include 文件路径
+  let depth = 0;
+  let active = true;
+  const stack: boolean[] = [];
   const includePaths: string[] = [];
+  
   for (const line of lines) {
     const trimLine = line.trim();
     if (trimLine.startsWith(';') || trimLine.startsWith('//')) continue;
+    
+    // 处理条件编译指令
+    if (active) {
+      // #IFDEF xxx
+      const ifdefMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IFDEF)\s+(\w+)/i);
+      if (ifdefMatch) {
+        const defineName = ifdefMatch[2].toUpperCase();
+        const isDefined = defines.has(defineName);
+        stack.push(active);
+        active = isDefined;
+        depth++;
+        // 在条件判断之后收集 #DEFINE
+        const defineMatch = trimLine.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+        if (defineMatch) {
+          const name = defineMatch[1].toUpperCase();
+          const value = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+          defines.set(name, value);
+        }
+        continue;
+      }
+      
+      // #IFNDEF xxx
+      const ifndefMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IFNDEF)\s+(\w+)/i);
+      if (ifndefMatch) {
+        const defineName = ifndefMatch[2].toUpperCase();
+        const isDefined = defines.has(defineName);
+        stack.push(active);
+        active = !isDefined;
+        depth++;
+        // 在条件判断之后收集 #DEFINE
+        const defineMatch = trimLine.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+        if (defineMatch) {
+          const name = defineMatch[1].toUpperCase();
+          const value = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+          defines.set(name, value);
+        }
+        continue;
+      }
+      
+      // #IF xxx（支持比较表达式）
+      const ifMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IF)\s+(.+)/i);
+      if (ifMatch) {
+        const condition = ifMatch[2].trim();
+        const result = evaluateConditionWithMap(condition, defines);
+        stack.push(active);
+        active = result;
+        depth++;
+        // 在条件判断之后收集 #DEFINE
+        const defineMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IF)\s+(.+?)(?:#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?)?$/i);
+        if (defineMatch && defineMatch[2]) {
+          const name = defineMatch[2].toUpperCase();
+          const value = defineMatch[3] ? defineMatch[3].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+          defines.set(name, value);
+        }
+        continue;
+      }
+    }
+    
+    // #ELSE
+    if (/^\s*(?:#\s*)?\.?(ELSE)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = !active;
+      }
+      continue;
+    }
+    
+    // #ELIF xxx
+    if (/^\s*(?:#\s*)?\.?(ELIF)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = !active;
+      }
+      continue;
+    }
+    
+    // #ENDIF
+    if (/^\s*(?:#\s*)?\.?(ENDIF)\b/i.test(trimLine)) {
+      if (depth > 0) {
+        active = stack.pop() || true;
+        depth--;
+      }
+      continue;
+    }
+    
+    // 收集 #DEFINE（在条件判断之后收集，这样才能正确处理头文件保护模式）
+    if (active) {
+      const defineMatch = trimLine.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+      if (defineMatch) {
+        const defineName = defineMatch[1].toUpperCase();
+        const defineValue = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+        defines.set(defineName, defineValue);
+      }
+    }
     
     // 收集 include 文件路径
     const includeMatch = trimLine.match(/#include\s+([">])([^">]+)\1/i);
@@ -701,16 +918,23 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
     }
   }
   
-  // 处理所有 include 文件
+  // 处理所有 include 文件（递归）
   for (const incPath of includePaths) {
     const includeDefines = collectDefinesFromFile(incPath, visited);
-    includeDefines.forEach(d => defines.add(d));
+    includeDefines.forEach((value, key) => {
+      if (!defines.has(key)) {
+        defines.set(key, value);
+      }
+    });
   }
   
-  // 处理当前文件中的 #DEFINE，考虑条件编译
-  let depth = 0;
-  let active = true;
-  const stack: boolean[] = [];
+  // 第二遍：处理 cblock 内部变量
+  depth = 0;
+  active = true;
+  stack.length = 0;
+  let inCblock = false;
+  let cblockStartNum = 0;
+  let cblockCurrentNum = 0;
   
   for (const line of lines) {
     const trimLine = line.trim();
@@ -740,12 +964,13 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
         continue;
       }
       
-      // #IF xxx
-      const ifMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IF)\s+(\S+)/i);
+      // #IF xxx（支持比较表达式）
+      const ifMatch = trimLine.match(/^\s*(?:#\s*)?\.?(IF)\s+(.+)/i);
       if (ifMatch) {
-        const val = ifMatch[2];
+        const condition = ifMatch[2].trim();
+        const result = evaluateConditionWithMap(condition, defines);
         stack.push(active);
-        active = val !== '0';
+        active = result;
         depth++;
         continue;
       }
@@ -776,17 +1001,182 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
       continue;
     }
     
-    // 收集 #DEFINE
-    if (active) {
-      const defineMatch = trimLine.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)/i);
-      if (defineMatch) {
-        const defineName = defineMatch[1].toUpperCase();
-        defines.add(defineName);
+    // 只有在活动块中才处理
+    if (!active) {
+      continue;
+    }
+    
+    // 处理 cblock 开始
+    const cblockMatch = trimLine.match(/^\s*CBLOCK\s+(.+)/i);
+    if (cblockMatch) {
+      let startNumStr = cblockMatch[1].trim().replace(/;.*$/, '').trim();
+      // 先展开表达式中的所有宏定义
+      startNumStr = expandDefines(startNumStr, defines);
+      // 先尝试直接解析数字
+      let startNum = parseNumber(startNumStr);
+      // 如果直接解析失败，尝试计算表达式
+      if (startNum === null && /[+\-*/|\(\)]/.test(startNumStr)) {
+        startNum = evaluateExpression(startNumStr, defines);
       }
+      if (startNum !== null && startNum >= 0 && startNum <= 255) {
+        inCblock = true;
+        cblockStartNum = startNum;
+        cblockCurrentNum = cblockStartNum;
+      }
+      continue;
+    }
+    
+    // 处理 cblock 结束
+    if (/^\s*ENDC\b/i.test(trimLine)) {
+      inCblock = false;
+      continue;
+    }
+    
+    // 处理 cblock 内部的变量定义
+    if (inCblock) {
+      // 提取变量名（可以是多个变量，用空格或换行分隔）
+      const vars = trimLine.split(/\s+/).filter(v => v && !v.startsWith(';'));
+      for (const varName of vars) {
+        if (varName && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+          const upperName = varName.toUpperCase();
+          if (!defines.has(upperName)) {
+            defines.set(upperName, cblockCurrentNum.toString());
+          }
+          cblockCurrentNum++;
+        }
+      }
+      continue;
     }
   }
   
   return defines;
+}
+
+// 使用 Map 的条件表达式求值函数
+function evaluateConditionWithMap(condition: string, defines: Map<string, string>): boolean {
+  try {
+    const operators = ['==', '!=', '>=', '<=', '>', '<'];
+    
+    for (const op of operators) {
+      const idx = condition.indexOf(op);
+      if (idx !== -1) {
+        const left = condition.substring(0, idx).trim();
+        const right = condition.substring(idx + op.length).trim();
+        
+        const leftVal = parseConditionValueWithMap(left, defines);
+        const rightVal = parseConditionValueWithMap(right, defines);
+        
+        if (leftVal === null || rightVal === null) {
+          return true;
+        }
+        
+        switch (op) {
+          case '==': return leftVal === rightVal;
+          case '!=': return leftVal !== rightVal;
+          case '>=': return leftVal >= rightVal;
+          case '<=': return leftVal <= rightVal;
+          case '>': return leftVal > rightVal;
+          case '<': return leftVal < rightVal;
+        }
+      }
+    }
+    
+    const val = parseConditionValueWithMap(condition, defines);
+    return val !== null && val !== 0;
+  } catch {
+    return true;
+  }
+}
+
+// 使用 Map 的值解析函数
+function parseConditionValueWithMap(val: string, defines: Map<string, string>): number | null {
+  // 如果是已定义的符号，获取其值
+  if (defines.has(val.toUpperCase())) {
+    const definedValue = defines.get(val.toUpperCase()) || '';
+    // 如果没有值（如 #define xxx），返回1（真）
+    if (!definedValue) {
+      return 1;
+    }
+    // 尝试解析值
+    const num = parseNumber(definedValue);
+    if (num !== null) {
+      return num;
+    }
+    // 如果值是另一个符号，递归解析
+    return parseConditionValueWithMap(definedValue, defines);
+  }
+  
+  // 尝试解析数字
+  if (/^0x[0-9A-Fa-f]+$/i.test(val)) {
+    return parseInt(val, 16);
+  }
+  if (/^\d+$/.test(val)) {
+    return parseInt(val, 10);
+  }
+  
+  return null;
+}
+
+// 计算条件表达式的值（支持 ==, !=, >, <, >=, <= 等比较运算符）
+function evaluateCondition(condition: string, defines: Set<string>): boolean {
+  try {
+    // 支持的比较运算符
+    const operators = ['==', '!=', '>=', '<=', '>', '<'];
+    
+    for (const op of operators) {
+      const idx = condition.indexOf(op);
+      if (idx !== -1) {
+        const left = condition.substring(0, idx).trim();
+        const right = condition.substring(idx + op.length).trim();
+        
+        // 解析左右两边的值
+        const leftVal = parseConditionValue(left, defines);
+        const rightVal = parseConditionValue(right, defines);
+        
+        if (leftVal === null || rightVal === null) {
+          // 无法解析，视为真（保持活动）
+          return true;
+        }
+        
+        // 执行比较
+        switch (op) {
+          case '==': return leftVal === rightVal;
+          case '!=': return leftVal !== rightVal;
+          case '>=': return leftVal >= rightVal;
+          case '<=': return leftVal <= rightVal;
+          case '>': return leftVal > rightVal;
+          case '<': return leftVal < rightVal;
+        }
+      }
+    }
+    
+    // 如果没有比较运算符，直接解析为布尔值
+    const val = parseConditionValue(condition, defines);
+    return val !== null && val !== 0;
+  } catch {
+    // 解析失败，视为真（保持活动）
+    return true;
+  }
+}
+
+// 解析条件表达式中的值
+function parseConditionValue(val: string, defines: Set<string>): number | null {
+  // 如果是已定义的符号，返回1（真）
+  if (defines.has(val.toUpperCase())) {
+    return 1;
+  }
+  
+  // 尝试解析数字
+  // 十六进制
+  if (/^0x[0-9A-Fa-f]+$/i.test(val)) {
+    return parseInt(val, 16);
+  }
+  // 十进制
+  if (/^\d+$/.test(val)) {
+    return parseInt(val, 10);
+  }
+  
+  return null;
 }
 
 // 解析非活动块，返回需要跳过的行号集合
@@ -795,27 +1185,21 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
 function getInactiveLinesNY(content: string, filePath: string): Set<number> {
   const lines = content.split('\n');
   const inactiveLines = new Set<number>();
-  const defines = new Set<string>();
+  const defines = new Map<string, string>();
   let depth = 0;
   let inactive = false;
   let blockStart = -1;
   
-  // 收集 include 文件中的 defines
+  // 收集 include 文件中的 defines（包括值）
   const visited = new Set<string>();
   const includeDefines = collectDefinesFromFile(filePath, visited);
-  includeDefines.forEach(d => defines.add(d));
+  includeDefines.forEach((value, key) => defines.set(key, value));
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
 
     // 跳过注释行
     if (line.startsWith(';') || line.startsWith('//')) continue;
-
-    // 收集 #DEFINE（在条件判断之前收集，这样才能顺序执行）
-    const defineMatch = line.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)/i);
-    if (defineMatch) {
-      defines.add(defineMatch[1].toUpperCase());
-    }
 
     // 匹配预处理指令，支持 #IF / IF / .IF 等多种格式（允许行首空白）
     // #IFDEF xxx 或 IFDEF xxx 或 .IFDEF xxx
@@ -828,6 +1212,13 @@ function getInactiveLinesNY(content: string, filePath: string): Set<number> {
         }
       } else {
         depth++;
+      }
+      // 在条件判断之后收集 #DEFINE
+      const defineMatch = line.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+      if (defineMatch) {
+        const name = defineMatch[1].toUpperCase();
+        const value = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+        defines.set(name, value);
       }
       continue;
     }
@@ -843,20 +1234,34 @@ function getInactiveLinesNY(content: string, filePath: string): Set<number> {
       } else {
         depth++;
       }
+      // 在条件判断之后收集 #DEFINE
+      const defineMatch = line.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+      if (defineMatch) {
+        const name = defineMatch[1].toUpperCase();
+        const value = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+        defines.set(name, value);
+      }
       continue;
     }
 
-    // #IF xxx 或 IF xxx 或 .IF xxx
-    const ifMatch = line.match(/^\s*(?:#\s*)?\.?(IF)\s+(\S+)/i);
+    // 收集 #DEFINE（在条件判断之后收集，这样才能正确处理头文件保护模式）
+    const defineMatch = line.match(/#\s*DEFINE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))?/i);
+    if (defineMatch) {
+      const name = defineMatch[1].toUpperCase();
+      const value = defineMatch[2] ? defineMatch[2].trim().replace(/;.*$/, '').replace(/\/\/.*$/, '').trim() : '';
+      defines.set(name, value);
+    }
+
+    // #IF xxx 或 IF xxx 或 .IF xxx（支持比较表达式）
+    const ifMatch = line.match(/^\s*(?:#\s*)?\.?(IF)\s+(.+)/i);
     if (ifMatch) {
       if (!inactive) {
-        const val = ifMatch[2];
-        // 支持 0/1 数值判断
-        if (val === '0') {
+        const condition = ifMatch[2].trim();
+        // 尝试解析条件表达式（支持 include 文件中的定义）
+        const result = evaluateConditionWithMap(condition, defines);
+        if (!result) {
           inactive = true;
           blockStart = i;
-        } else if (val !== '1') {
-          // 非0/1的值视为真（非活动）
         }
       } else {
         depth++;
@@ -973,8 +1378,8 @@ function getCblockDefinitionLines(content: string): Set<number> {
     // 去除注释后检查
     const lineWithoutComment = line.replace(/;.*$/, '').trim();
 
-    // 检查是否是 cblock 开始
-    if (/^\s*CBLOCK\s+\S+/i.test(lineWithoutComment)) {
+    // 检查是否是 cblock 开始（支持表达式作为起始地址）
+    if (/^\s*CBLOCK\s+(.+)/i.test(lineWithoutComment)) {
       inCblock = true;
     }
 

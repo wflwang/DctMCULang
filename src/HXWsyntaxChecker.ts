@@ -34,14 +34,14 @@ const HXW_PSEUDO = new Set([
 
 // 预处理条件指令 (支持 #IF / IF / .IF 等多种格式)
 const HXW_CONDITIONAL_PSEUDO = new Set([
-  'IF', 'IFDEF', 'IFNDEF', 'ELIF', 'ELSE', 'ENDIF'
+  'IF', 'IFDEF', 'IFNDEF', 'ELIF', 'ELSE', 'ENDIF', 'ELSEIFDEF'
 ]);
 
 // #define 类伪指令
 const HXW_DEFINE_PSEUDO = new Set([
   '#DEFINE', '#INCLUDE', 'INCLUDE',
   '#IF', '#IFDEF', '#IFNDEF', '#ENDIF',
-  '#ELSE', '#ELIF'
+  '#ELSE', '#ELIF', '#ELSEIFDEF'
 ]);
 
 // 立即数指令（操作数为立即数，需要验证 0-255）
@@ -620,6 +620,17 @@ function collectDefinesFromFile(filePath: string, visited: Set<string>): Set<str
       continue;
     }
     
+    // #ELSEIFDEF xxx
+    const elseifdefMatch = trimLine.match(/^\s*(?:#\s*)?\.?(ELSEIFDEF)\s+(\w+)/i);
+    if (elseifdefMatch) {
+      if (depth > 0) {
+        const defineName = elseifdefMatch[2].toUpperCase();
+        const isDefined = defines.has(defineName);
+        active = !active && isDefined;
+      }
+      continue;
+    }
+    
     // #ENDIF
     if (/^\s*(?:#\s*)?\.?(ENDIF)\b/i.test(trimLine)) {
       if (depth > 0) {
@@ -740,6 +751,35 @@ function getInactiveLinesHXW(content: string, filePath: string): Set<number> {
         } else if (!inactive && blockStart === -1) {
           inactive = true;
           blockStart = i;
+        }
+      }
+      continue;
+    }
+
+    // #ELSEIFDEF xxx 或 ELSEIFDEF xxx 或 .ELSEIFDEF xxx
+    const elseifdefMatch = line.match(/^\s*(?:#\s*)?\.?(ELSEIFDEF)\s+(\w+)/i);
+    if (elseifdefMatch) {
+      if (depth === 0) {
+        if (inactive && blockStart >= 0) {
+          // 当前块是 inactive，检查 ELSEIFDEF 条件
+          const defineName = elseifdefMatch[2].toUpperCase();
+          if (defines.has(defineName)) {
+            // 条件满足，激活此块
+            for (let j = blockStart; j < i; j++) inactiveLines.add(j);
+            inactive = false;
+            blockStart = -1;
+          } else {
+            // 条件不满足，继续保持 inactive
+          }
+        } else if (!inactive && blockStart === -1) {
+          // 当前块是 active，检查 ELSEIFDEF 条件
+          const defineName = elseifdefMatch[2].toUpperCase();
+          if (!defines.has(defineName)) {
+            // 条件不满足，标记为 inactive
+            inactive = true;
+            blockStart = i;
+          }
+          // 条件满足，继续保持 active（不做任何操作）
         }
       }
       continue;
